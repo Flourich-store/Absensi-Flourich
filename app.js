@@ -1,13 +1,17 @@
 /**
- * app.js — seluruh layar aplikasi absensi (bagian 11 PRD).
+ * app.js — layar Aplikasi Absensi karyawan (bagian 11 PRD).
  * Desain mobile-first, navigasi tab di bawah, semua teks berbahasa Indonesia.
  *
  * Layar karyawan : Beranda (absen satu layar), Izin, Riwayat, Profil
- * Layar admin    : Dashboard, Absensi (+koreksi), Persetujuan Izin, Karyawan,
- *                  Lokasi, Izin, Riwayat, Pengaturan (+Libur), Rekap, Log, Profil
+ * Layar admin    : terpisah di situs "dashboard/" (berkas dashboard/app.js)
  *
  * Aturan tampilan: setiap layar punya pesan loading, error, dan data kosong;
  * tombol kirim dinonaktifkan saat proses berjalan agar tidak terkirim ganda.
+ *
+ * CATATAN PEMBELAHAN: inti berkas ini (state, helper, login, kerangka tab,
+ * boot) juga dimiliki dashboard/app.js agar tiap situs berdiri sendiri penuh
+ * dan bisa di-hosting terpisah. Perubahan pada bagian inti harus diterapkan
+ * ke kedua berkas.
  */
 
 'use strict';
@@ -331,7 +335,13 @@ function mulaiJam(el) {
 /* Layar Login                                                       */
 /* ================================================================ */
 
-function tampilkanLogin(pesan) {
+function tampilkanLogin(pesan, tautan) {
+  // tautan.opsional: tampilkan tombol ke situs lain (akun salah situs)
+  var t = $('login-tautan');
+  if (t) {
+    if (tautan && tautan.url) { t.textContent = tautan.teks; t.href = tautan.url; t.hidden = false; }
+    else { t.hidden = true; t.removeAttribute('href'); }
+  }
   $('app').hidden = true;
   $('screen-login').hidden = false;
   $('overlay-absen').hidden = true;
@@ -369,6 +379,17 @@ function kirimLogin(ev) {
   setBusy(btn, true, 'Memeriksa…');
   api('login', { username: username, pin: pin })
     .then(function (data) {
+      // Situs ini khusus karyawan: tutup sesi yang baru dibuat server lalu
+      // arahkan ke situs dashboard (situs & sesi terpisah penuh).
+      if (data.role === 'admin') {
+        if (data.token) setToken(data.token);
+        api('logout', {}).catch(function () {});
+        clearToken();
+        $('login-pin').value = '';
+        tampilkanLogin('Akun administrator. Silakan masuk lewat situs Dashboard Admin.',
+          { teks: 'Buka Dashboard Admin', url: SITUS_DASHBOARD });
+        return;
+      }
       state.user = data;
       if (data.token) setToken(data.token);
       simpanUser(data);
@@ -408,23 +429,8 @@ var TAB_KARYAWAN = [
   { id: 'profil', label: 'Profil', ico: 'profil' }
 ];
 
-var TAB_ADMIN = [
-  { id: 'beranda', label: 'Beranda', ico: 'beranda' },
-  { id: 'dashboard', label: 'Dashboard', ico: 'dashboard' },
-  { id: 'absensi', label: 'Absensi', ico: 'absensi' },
-  { id: 'persetujuan', label: 'Persetujuan', ico: 'persetujuan' },
-  { id: 'karyawan', label: 'Karyawan', ico: 'karyawan' },
-  { id: 'lokasi', label: 'Lokasi', ico: 'lokasi' },
-  { id: 'izin', label: 'Izin', ico: 'izin' },
-  { id: 'riwayat', label: 'Riwayat', ico: 'riwayat' },
-  { id: 'pengaturan', label: 'Pengaturan', ico: 'pengaturan' },
-  { id: 'rekap', label: 'Rekap', ico: 'rekap' },
-  { id: 'log', label: 'Log', ico: 'log' },
-  { id: 'profil', label: 'Profil', ico: 'profil' }
-];
-
 function tabSekarang() {
-  return state.user && state.user.role === 'admin' ? TAB_ADMIN : TAB_KARYAWAN;
+  return TAB_KARYAWAN;
 }
 
 function gambarTabbar() {
@@ -546,9 +552,11 @@ function berandaHTML(h, user) {
       '</div>';
   }
 
-  var lokasiInfo = h.lokasi
-    ? '<div class="kv"><span>Lokasi kerja</span><b>' + esc(h.lokasi.nama_lokasi) + '</b></div>' +
-      '<div class="kv"><span>Radius</span><b>' + esc(h.lokasi.radius_m) + ' m</b></div>'
+  var daftarLokasiBeranda = h.lokasi_list || (h.lokasi ? [h.lokasi] : []);
+  var lokasiInfo = daftarLokasiBeranda.length
+    ? daftarLokasiBeranda.map(function (l) {
+        return '<div class="kv"><span>' + esc(l.nama_lokasi) + '</span><b>radius ' + esc(l.radius_m) + ' m</b></div>';
+      }).join('')
     : '<div class="kv"><span>Lokasi kerja</span><b class="muted">Belum diatur — hubungi admin</b></div>';
 
   return banner +
@@ -668,28 +676,32 @@ function petaGalat(kotak, pesan) {
  * @param {object} lokasi  {latitude,longitude,radius_m,nama_lokasi} lokasi kerja
  * @param {object} hasil   hasil preview_absen (opsional; null = belum divalidasi)
  */
+/** Kumpulkan lokasi kerja (boleh lebih dari satu) untuk peta. */
+function daftarLokasiPeta_(lokasi, hasil) {
+  var list = (hasil && hasil.lokasi_list && hasil.lokasi_list.length)
+    ? hasil.lokasi_list
+    : (Object.prototype.toString.call(lokasi) === '[object Array]' ? lokasi : (lokasi ? [lokasi] : []));
+  return list.filter(function (l) {
+    return l && angkaAtauNull(l.latitude) !== null && angkaAtauNull(l.longitude) !== null;
+  });
+}
+
 function gambarPeta(posisi, lokasi, hasil) {
   var bungkus = $('peta-bungkus');
   var el = $('peta-lokasi');
   if (!bungkus || !el) return;
 
-  var latLokasi = lokasi ? angkaAtauNull(lokasi.latitude) : null;
-  var lngLokasi = lokasi ? angkaAtauNull(lokasi.longitude) : null;
-  if (!petaSiap() || !posisi || latLokasi === null || lngLokasi === null) {
+  var list = daftarLokasiPeta_(lokasi, hasil);
+  if (!petaSiap() || !posisi || !list.length) {
     hancurkanPeta();
     return;
   }
-
-  var radius = angkaAtauNull(hasil && hasil.radius_m) || angkaAtauNull(lokasi.radius_m) || 100;
-  var jarak = hasil ? angkaAtauNull(hasil.jarak_m) : null;
-  var valid = hasil ? !!hasil.valid : null;          // null = belum divalidasi server
-  var warna = valid === false ? '#f0544f' : '#1b7a43';
 
   bungkus.hidden = false;
 
   // Bila peta sudah ada, cukup perbarui posisi/lapisan
   if (petaAbsen) {
-    perbaruiPetaAbsen(posisi, latLokasi, lngLokasi, radius, jarak, valid, warna);
+    perbaruiPetaAbsen(posisi, list, hasil);
     return;
   }
 
@@ -699,11 +711,12 @@ function gambarPeta(posisi, lokasi, hasil) {
   // Tanpa ini, dua peta bisa hidup dalam satu kontainer / peta yatim tetap hidup
   // setelah layar ditutup.
   var gen = ++petaGenerasi;
+  var pusat = list[0];
   el.innerHTML = '';
-  petaBuat(el, { lat: latLokasi, lng: lngLokasi, zoom: 16, interaktif: false }).then(function (p) {
+  petaBuat(el, { lat: angkaAtauNull(pusat.latitude), lng: angkaAtauNull(pusat.longitude), zoom: 16, interaktif: false }).then(function (p) {
     if (gen !== petaGenerasi) { if (p.hancurkan) p.hancurkan(); return; }
     petaAbsen = p;
-    perbaruiPetaAbsen(posisi, latLokasi, lngLokasi, radius, jarak, valid, warna);
+    perbaruiPetaAbsen(posisi, list, hasil);
     // Setelah ubin pertama selesai digambar ('idle'), ulangi fit sekali: jaring
     // pengaman bila kamera sempat tergeser saat gaya/ubin masih dimuat.
     if (p.peta && p.peta.once) {
@@ -719,15 +732,26 @@ function gambarPeta(posisi, lokasi, hasil) {
   });
 }
 
-function perbaruiPetaAbsen(posisi, latLokasi, lngLokasi, radius, jarak, valid, warna) {
+function perbaruiPetaAbsen(posisi, list, hasil) {
   if (!petaAbsen) return;
-  petaArgTerkini = [posisi, latLokasi, lngLokasi, radius, jarak, valid, warna];
+  petaArgTerkini = [posisi, list, hasil];
 
-  // Lingkaran radius lokasi kerja
-  petaAbsen.lapisanLingkaran('radius-lokasi', latLokasi, lngLokasi, radius, warna, 0.12);
+  var valid = hasil ? !!hasil.valid : null;          // null = belum divalidasi server
+  var terpilih = hasil ? hasil.id_lokasi_terpilih : null;
+  var jarak = hasil ? angkaAtauNull(hasil.jarak_m) : null;
 
-  // Pin lokasi kerja
-  petaAbsen.lapisanPenanda('pin-lokasi', latLokasi, lngLokasi, { jenis: 'pin', warna: warna });
+  // Lingkaran radius + pin UNTUK SEMUA lokasi kerja
+  list.forEach(function (l) {
+    var lat = angkaAtauNull(l.latitude);
+    var lng = angkaAtauNull(l.longitude);
+    var radius = angkaAtauNull(l.radius_m) || 100;
+    var warna = valid === false ? '#f0544f' : '#1b7a43';
+    petaAbsen.lapisanLingkaran('radius-' + l.id_lokasi, lat, lng, radius, warna, 0.12);
+    petaAbsen.lapisanPenanda('pin-' + l.id_lokasi, lat, lng, {
+      jenis: 'pin',
+      warna: terpilih && terpilih === l.id_lokasi ? '#0d5c33' : warna
+    });
+  });
 
   // Titik biru posisi pengguna + lingkaran akurasi GPS
   if (posisi.akurasi > 0) {
@@ -735,9 +759,12 @@ function perbaruiPetaAbsen(posisi, latLokasi, lngLokasi, radius, jarak, valid, w
   }
   petaAbsen.lapisanPenanda('titik-saya', posisi.lat, posisi.lng, { jenis: 'titik', warna: PETA_BIRU });
 
-  // Bingkai peta: pusat + posisi pengguna
+  // Bingkai peta: semua lokasi + posisi pengguna
   try {
-    var bounds = new maplibregl.LngLatBounds([lngLokasi, latLokasi], [posisi.lng, posisi.lat]);
+    var bounds = new maplibregl.LngLatBounds([posisi.lng, posisi.lat], [posisi.lng, posisi.lat]);
+    list.forEach(function (l) {
+      bounds.extend([angkaAtauNull(l.longitude), angkaAtauNull(l.latitude)]);
+    });
     petaAbsen.peta.fitBounds(bounds, { padding: 24, maxZoom: 17, duration: 0 });
   } catch (e) {}
 
@@ -752,8 +779,8 @@ function perbaruiPetaAbsen(posisi, latLokasi, lngLokasi, radius, jarak, valid, w
   // Keterangan
   var ket = $('peta-ket');
   if (ket) {
-    ket.innerHTML = ikonSvg('bumi') + ' <span>Lingkaran absen ' + esc(Math.round(radius)) + ' m' +
-      (valid === false ? ' — posisi Anda di luar area' : ' · titik biru posisi Anda') + '</span>';
+    ket.innerHTML = ikonSvg('bumi') + ' <span>' + esc(list.length) + ' lokasi kerja ditampilkan' +
+      (valid === false ? ' — posisi Anda di luar semua area' : ' · titik biru posisi Anda') + '</span>';
   }
 }
 
@@ -848,6 +875,7 @@ function gambarAbsen() {
       '<p class="peta-ket small muted" id="peta-ket"></p>' +
     '</section>' +
     '<div class="absen-status" id="absen-status" role="status"></div>' +
+    '<div class="absen-lokasi-list" id="absen-lokasi-list"></div>' +
     '<div class="absen-kamera" id="absen-kamera" hidden></div>' +
     '<div class="absen-kartu">' +
       '<button type="button" class="absen-foto" id="absen-foto" aria-label="Ambil selfie"></button>' +
@@ -972,6 +1000,23 @@ function perbaruiAbsen() {
   var jenisTeks = a.jenis === 'masuk' ? 'Absen Masuk' : 'Absen Pulang';
   $('absen-jenis').textContent = jenisTeks;
   $('absen-jarak').textContent = h ? labelJarak(h.jarak_m) : '—';
+
+  // --- semua lokasi kerja + jarak ke masing-masing
+  var listLokasi = $('absen-lokasi-list');
+  if (listLokasi) {
+    var hariLokasi = state.hariIni || {};
+    var daftarLokasi = (h && h.lokasi_list) || hariLokasi.lokasi_list || [];
+    listLokasi.innerHTML = daftarLokasi.length
+      ? '<div class="card"><p class="card-title">Lokasi kerja Anda</p>' +
+        daftarLokasi.map(function (l) {
+          var dipakai = h && h.id_lokasi_terpilih === l.id_lokasi;
+          return '<div class="kv"' + (dipakai ? ' style="font-weight:700"' : '') + '>' +
+            '<span>' + esc(l.nama_lokasi) + (dipakai ? ' (dipakai)' : '') + '</span><b>' +
+            (l.jarak_m === null || l.jarak_m === undefined ? '—' : esc(labelJarak(l.jarak_m))) +
+            ' · radius ' + esc(l.radius_m) + ' m</b></div>';
+        }).join('') + '</div>'
+      : '';
+  }
 
   var tambahan = $('absen-baris-tambahan');
   var hari = state.hariIni || {};
@@ -1307,6 +1352,7 @@ function tampilSuksesAbsen() {
       '<p class="small muted">' + esc(tglIndonesia(new Date())) + '</p>' +
     '</div>' +
     '<div class="card">' + rincian +
+      '<div class="kv"><span>Lokasi</span><b>' + esc(d.nama_lokasi || '—') + '</b></div>' +
       '<div class="kv"><span>Jarak tercatat</span><b>' + esc(labelJarak(d.jarak_m)) + '</b></div>' +
       '<div class="kv"><span>Foto</span><b>Tersimpan di Drive</b></div>' +
     '</div>';
@@ -1591,893 +1637,6 @@ function badgeStatusAbsen(status) {
 }
 
 /* ================================================================ */
-/* SCREEN: Dashboard (admin) — F10                                   */
-/* ================================================================ */
-
-SCREENS.dashboard = {
-  title: 'Dashboard',
-  render: function (el) {
-    muatPanel('dashboard_hari_ini', {}, el, 'Memuat dashboard hari ini…', function (d) {
-        var j = d.jumlah;
-        var html =
-          '<div class="banner info">' + esc(tglIndonesia(tanggalLokal(d.tanggal))) + ' · pukul ' + esc(d.jam_sekarang) +
-          (d.hari_libur ? ' · ' + ikonSvg('libur') + ' libur: ' + esc(d.hari_libur.keterangan || 'Hari libur') : (d.hari_kerja ? '' : ' · bukan hari kerja')) + '</div>' +
-          '<div class="stat-grid">' +
-            '<div class="stat hadir"><b>' + j.hadir + '</b><span>Hadir</span></div>' +
-            '<div class="stat terlambat"><b>' + j.terlambat + '</b><span>Terlambat</span></div>' +
-            '<div class="stat izin"><b>' + j.izin + '</b><span>Izin</span></div>' +
-            '<div class="stat belum"><b>' + j.belum_absen + '</b><span>Belum Absen</span></div>' +
-          '</div>';
-        if (!d.karyawan.length) {
-          html += emptyHTML(ikonSvg('karyawan'), 'Belum ada karyawan. Tambahkan lewat menu Karyawan.');
-        } else {
-          html += '<div class="table-wrap"><table class="data"><thead><tr>' +
-            '<th>Nama</th><th>Status</th><th>Masuk</th><th>Pulang</th><th>Keterangan</th>' +
-            '</tr></thead><tbody>' +
-            d.karyawan.map(function (k) {
-              return '<tr><td>' + esc(k.nama) + '<br><span class="small muted">' + esc(k.jabatan || k.id_karyawan) + '</span></td>' +
-                '<td>' + badgeStatusAbsen(k.status) + '</td>' +
-                '<td>' + esc(tampilJam(k.jam_masuk) || '—') + '</td>' +
-                '<td>' + esc(tampilJam(k.jam_pulang) || '—') + '</td>' +
-                '<td class="wrap small">' + esc(k.keterangan || '') + '</td>' +
-              '</tr>';
-            }).join('') + '</tbody></table></div>';
-        }
-        html += '<p class="small muted mt">Catatan: "Belum Absen Pulang" berarti data absen masuk tersimpan tetapi jam pulang masih kosong — lengkapi lewat menu Absensi → Koreksi.</p>';
-        el.innerHTML = html;
-      })
-      .catch(function (e) {
-        if (tanganiErrorSesi(e)) return;
-        el.innerHTML = errorHTML(errPesan(e));
-        pasangCobaLagi(el, function () { SCREENS.dashboard.render(el); });
-      });
-  }
-};
-
-/* ================================================================ */
-/* SCREEN: Absensi (admin) — filter, lihat foto, koreksi — F8        */
-/* ================================================================ */
-
-var absensiState = { daftar: [], pilihanKaryawan: [] };
-
-SCREENS.absensi = {
-  title: 'Absensi',
-  render: function (el) {
-    var hariIni = new Date();
-    var str = hariIni.getFullYear() + '-' + jam2(hariIni.getMonth() + 1) + '-' + jam2(hariIni.getDate());
-    el.innerHTML =
-      '<div class="filter-bar">' +
-        '<label class="field"><span>Tanggal mulai</span><input type="date" id="abs-dari" value="' + str + '"></label>' +
-        '<label class="field"><span>Tanggal sampai</span><input type="date" id="abs-sampai" value="' + str + '"></label>' +
-        '<label class="field full"><span>Karyawan</span><select id="abs-karyawan"><option value="">Semua karyawan</option></select></label>' +
-        '<button type="button" class="btn btn-primary" id="btn-abs-tampil">Tampilkan</button>' +
-      '</div>' +
-      '<div id="abs-hasil">' + loadingHTML('Memuat daftar absensi…') + '</div>';
-    $('btn-abs-tampil').addEventListener('click', muatAbsensi);
-
-    // isi dropdown karyawan (langsung dari cache bila sudah tersedia)
-    muatPanel('karyawan_list', {}, null, '', function (data) {
-        absensiState.pilihanKaryawan = data.daftar || [];
-        var sel = $('abs-karyawan');
-        if (!sel) return;
-        sel.innerHTML = '<option value="">Semua karyawan</option>' + absensiState.pilihanKaryawan.map(function (k) {
-          return '<option value="' + esc(k.id_karyawan) + '">' + esc(k.nama) + '</option>';
-        }).join('');
-      })
-      .catch(function (e) { if (!tanganiErrorSesi(e)) toast(errPesan(e), 'err'); });
-
-    muatAbsensi();
-  }
-};
-
-function muatAbsensi() {
-  var kotak = $('abs-hasil');
-  if (!kotak) return;
-  var dari = $('abs-dari').value, sampai = $('abs-sampai').value, kid = $('abs-karyawan').value;
-  if (!dari || !sampai) { toast('Isi rentang tanggal terlebih dahulu.', 'err'); return; }
-  var payload = { tanggal_mulai: dari, tanggal_selesai: sampai };
-  if (kid) payload.id_karyawan = kid;
-
-  muatPanel('absensi_list', payload, kotak, 'Memuat daftar absensi…', function (data) {
-    absensiState.daftar = data.daftar || [];
-    renderAbsensi(kotak);
-  })
-    .catch(function (e) {
-      if (tanganiErrorSesi(e)) return;
-      kotak.innerHTML = errorHTML(errPesan(e));
-      pasangCobaLagi(kotak, muatAbsensi);
-    });
-}
-
-function renderAbsensi(kotak) {
-  var daftar = absensiState.daftar;
-  if (!daftar.length) {
-    kotak.innerHTML = emptyHTML(ikonSvg('absensi'), 'Tidak ada data absensi pada rentang tanggal ini.');
-    return;
-  }
-  kotak.innerHTML = daftar.map(function (r) {
-    var foto = '';
-    if (r.link_foto_masuk) foto += '<a class="btn btn-outline btn-sm" target="_blank" rel="noopener" href="' + esc(r.link_foto_masuk) + '">' + ikonSvg('kamera') + ' Foto Masuk</a> ';
-    if (r.link_foto_pulang) foto += '<a class="btn btn-outline btn-sm" target="_blank" rel="noopener" href="' + esc(r.link_foto_pulang) + '">' + ikonSvg('kamera') + ' Foto Pulang</a>';
-    if (!foto) foto = '<span class="small muted">—</span>';
-    // Tombol Lihat Peta hanya bila koordinat tersedia di data
-    var adaPeta = (angkaAtauNull(r.lat_masuk) !== null && angkaAtauNull(r.lng_masuk) !== null) ||
-                  (angkaAtauNull(r.lat_pulang) !== null && angkaAtauNull(r.lng_pulang) !== null);
-    var tombolPeta = adaPeta
-      ? '<button type="button" class="btn btn-outline btn-sm" data-peta-absen="' + esc(r.id_absen) + '">' + ikonSvg('lokasi') + ' Lihat Peta</button> '
-      : '';
-    return '<div class="row-item">' +
-      '<div class="row-head"><span class="row-name">' + esc(tampilTanggal(r.tanggal)) + ' · ' + esc(r.nama) + '</span>' + badgeStatusAbsen(r.status) + '</div>' +
-      '<div class="row-meta">Masuk ' + esc(tampilJam(r.jam_masuk) || '—') +
-      ' · Pulang ' + esc(tampilJam(r.jam_pulang) || 'Belum Absen Pulang') +
-      (r.jarak_masuk_m !== null ? ' · jarak ' + r.jarak_masuk_m + ' m' : '') + '</div>' +
-      (r.alasan_terlambat ? '<div class="row-meta">Alasan terlambat: ' + esc(r.alasan_terlambat) + '</div>' : '') +
-      (r.dikoreksi ? '<div class="row-meta">' + ikonSvg('pensil') + ' Dikoreksi — ' + esc(r.catatan_koreksi) + '</div>' : '') +
-      '<div class="btn-row">' + foto + '</div>' +
-      '<div class="btn-row">' + tombolPeta +
-        '<button type="button" class="btn btn-primary btn-sm" data-koreksi="' + esc(r.id_absen) + '">Koreksi</button>' +
-      '</div>' +
-    '</div>';
-  }).join('');
-
-  Array.prototype.forEach.call(kotak.querySelectorAll('[data-koreksi]'), function (b) {
-    b.addEventListener('click', function () {
-      var rec = absensiState.daftar.filter(function (x) { return x.id_absen === b.dataset.koreksi; })[0];
-      if (rec) bukaKoreksi(rec);
-    });
-  });
-  Array.prototype.forEach.call(kotak.querySelectorAll('[data-peta-absen]'), function (b) {
-    b.addEventListener('click', function () {
-      var rec = absensiState.daftar.filter(function (x) { return x.id_absen === b.dataset.petaAbsen; })[0];
-      if (rec) bukaPetaAbsensi(rec);
-    });
-  });
-}
-
-/**
- * Buka modal peta kecil menampilkan titik absen karyawan.
- */
-function bukaPetaAbsensi(r) {
-  var latMasuk = angkaAtauNull(r.lat_masuk);
-  var lngMasuk = angkaAtauNull(r.lng_masuk);
-  var latPulang = angkaAtauNull(r.lat_pulang);
-  var lngPulang = angkaAtauNull(r.lng_pulang);
-  var html =
-    '<p class="small muted">' + esc(tampilTanggal(r.tanggal)) + ' · ' + esc(r.nama) + '</p>' +
-    '<div class="lok-peta-bungkus">' +
-      '<div class="lok-peta" id="peta-absen-detail" role="img" aria-label="Peta titik absen"></div>' +
-    '</div>' +
-    '<div class="small muted" id="peta-absen-info">Memuat peta…</div>';
-  bukaModal('Peta Absensi', html, function () {
-    var el = $('peta-absen-detail');
-    var info = $('peta-absen-info');
-    var latTengah = latMasuk || latPulang || 0;
-    var lngTengah = lngMasuk || lngPulang || 0;
-    petaBuat(el, { lat: latTengah, lng: lngTengah, zoom: 17 }).then(function (p) {
-      var baris = [];
-      if (latMasuk !== null && lngMasuk !== null) {
-        p.lapisanPenanda('absen-masuk', latMasuk, lngMasuk, { jenis: 'pin', warna: '#1b7a43' });
-        baris.push('Masuk: ' + latMasuk.toFixed(6) + ', ' + lngMasuk.toFixed(6));
-      }
-      if (latPulang !== null && lngPulang !== null) {
-        p.lapisanPenanda('absen-pulang', latPulang, lngPulang, { jenis: 'pin', warna: '#f0544f' });
-        baris.push('Pulang: ' + latPulang.toFixed(6) + ', ' + lngPulang.toFixed(6));
-      }
-      info.textContent = baris.join(' · ');
-      // Bila hanya ada satu titik, fokus ke situ
-      if (latMasuk !== null && lngMasuk !== null && latPulang === null) {
-        try { p.peta.easeTo({ center: [lngMasuk, latMasuk], zoom: 17 }); } catch (e) {}
-      }
-    }).catch(function () {
-      petaGalat(el, 'Peta tidak tersedia. Pastikan internet aktif.');
-      info.textContent = '';
-    });
-  });
-}
-
-function bukaKoreksi(r) {
-  var html =
-    '<p class="small muted">' + esc(tampilTanggal(r.tanggal)) + ' · ' + esc(r.nama) + ' (' + esc(r.id_karyawan) + ')</p>' +
-    '<form id="form-koreksi" novalidate>' +
-      '<label class="field"><span>Jam masuk (HH:mm)</span><input type="text" id="kor-masuk" value="' + esc(tampilJam(r.jam_masuk) || '') + '" inputmode="numeric" required></label>' +
-      '<label class="field"><span>Jam pulang (HH:mm, kosongkan bila belum pulang)</span><input type="text" id="kor-pulang" value="' + esc(tampilJam(r.jam_pulang) || '') + '" inputmode="numeric"></label>' +
-      '<label class="field"><span>Status</span><select id="kor-status">' +
-        '<option value="Hadir"' + (r.status === 'Hadir' ? ' selected' : '') + '>Hadir</option>' +
-        '<option value="Terlambat"' + (r.status === 'Terlambat' ? ' selected' : '') + '>Terlambat</option>' +
-      '</select></label>' +
-      '<label class="field"><span>Alasan keterlambat</span><textarea id="kor-alasan" maxlength="500">' + esc(r.alasan_terlambat || '') + '</textarea></label>' +
-      '<label class="field"><span>Catatan koreksi (wajib)</span>' +
-      '<textarea id="kor-catatan" maxlength="500" placeholder="contoh: Lupa absen pulang, dikonfirmasi via WA" required></textarea></label>' +
-      '<p class="form-error" id="kor-error" hidden></p>' +
-      '<button type="submit" class="btn btn-primary btn-block" id="btn-kor-simpan">Simpan Koreksi</button>' +
-    '</form>';
-  bukaModal('Koreksi Absensi', html, function () {
-    $('form-koreksi').addEventListener('submit', function (ev) {
-      ev.preventDefault();
-      var err = $('kor-error');
-      err.hidden = true;
-      var catatan = $('kor-catatan').value.trim();
-      if (!catatan) { err.textContent = 'Catatan koreksi wajib diisi.'; err.hidden = false; return; }
-      var payload = {
-        id_absen: r.id_absen,
-        jam_masuk: $('kor-masuk').value.trim(),
-        jam_pulang: $('kor-pulang').value.trim(),
-        status: $('kor-status').value,
-        alasan_terlambat: $('kor-alasan').value.trim(),
-        catatan_koreksi: catatan
-      };
-      var btn = $('btn-kor-simpan');
-      setBusy(btn, true, 'Menyimpan…');
-      api('absensi_koreksi', payload)
-        .then(function () {
-          toast('Koreksi tersimpan dan tercatat di log.', 'ok');
-          tutupModal();
-          muatAbsensi();
-        })
-        .catch(function (e) {
-          if (tanganiErrorSesi(e)) return;
-          err.textContent = errPesan(e); err.hidden = false;
-          setBusy(btn, false);
-        });
-    });
-  });
-}
-
-/* ================================================================ */
-/* SCREEN: Persetujuan Izin (admin) — F9                              */
-/* ================================================================ */
-
-SCREENS.persetujuan = {
-  title: 'Persetujuan Izin',
-  render: function (el) {
-    el.innerHTML =
-      '<div class="filter-bar">' +
-        '<label class="field full"><span>Status</span><select id="izn-filter">' +
-          '<option value="Menunggu">Menunggu</option>' +
-          '<option value="">Semua status</option>' +
-          '<option value="Disetujui">Disetujui</option>' +
-          '<option value="Ditolak">Ditolak</option>' +
-          '<option value="Dibatalkan">Dibatalkan</option>' +
-        '</select></label>' +
-        '<button type="button" class="btn btn-primary" id="btn-izn-tampil">Tampilkan</button>' +
-      '</div>' +
-      '<div id="izn-hasil">' + loadingHTML('Memuat izin…') + '</div>';
-    $('btn-izn-tampil').addEventListener('click', muatPersetujuan);
-    muatPersetujuan();
-  }
-};
-
-function muatPersetujuan() {
-  var kotak = $('izn-hasil');
-  if (!kotak) return;
-  var status = $('izn-filter').value;
-  var payload = status ? { status: status } : {};
-  muatPanel('izin_list', payload, kotak, 'Memuat izin…', function (data) {
-      var daftar = data.daftar || [];
-      if (!daftar.length) {
-        kotak.innerHTML = emptyHTML(ikonSvg('persetujuan'), status === 'Menunggu' ? 'Tidak ada izin yang menunggu persetujuan.' : 'Tidak ada izin dengan filter ini.');
-        return;
-      }
-      kotak.innerHTML = daftar.map(function (r) {
-        return '<div class="row-item">' +
-          '<div class="row-head"><span class="row-name">' + esc(r.nama) + ' · ' + esc(r.jenis) + '</span>' + badgeIzin(r.status) + '</div>' +
-          '<div class="row-meta">' + ikonSvg('kalender') + ' ' + esc(tampilTanggal(r.tanggal_mulai)) + ' s/d ' + esc(tampilTanggal(r.tanggal_selesai)) + '</div>' +
-          '<div class="row-meta">' + esc(r.alasan) + '</div>' +
-          (r.catatan_admin ? '<div class="row-meta">Catatan: ' + esc(r.catatan_admin) + '</div>' : '') +
-          (r.status === 'Menunggu' ?
-            '<div class="btn-row">' +
-            '<button type="button" class="btn btn-success btn-sm" data-setujui="' + esc(r.id_izin) + '">Setujui</button>' +
-            '<button type="button" class="btn btn-danger btn-sm" data-tolak="' + esc(r.id_izin) + '">Tolak</button>' +
-            '</div>' : '') +
-        '</div>';
-      }).join('');
-      Array.prototype.forEach.call(kotak.querySelectorAll('[data-setujui]'), function (b) {
-        b.addEventListener('click', function () { bukaProsesIzin(b.dataset.setujui, 'Disetujui'); });
-      });
-      Array.prototype.forEach.call(kotak.querySelectorAll('[data-tolak]'), function (b) {
-        b.addEventListener('click', function () { bukaProsesIzin(b.dataset.tolak, 'Ditolak'); });
-      });
-    })
-    .catch(function (e) {
-      if (tanganiErrorSesi(e)) return;
-      kotak.innerHTML = errorHTML(errPesan(e));
-      pasangCobaLagi(kotak, muatPersetujuan);
-    });
-}
-
-function bukaProsesIzin(id, keputusan) {
-  var html =
-    '<p>Keputusan: <strong>' + (keputusan === 'Disetujui' ? ikonSvg('centang-lingkar') + ' Disetujui' : ikonSvg('silang-lingkar') + ' Ditolak') + '</strong></p>' +
-    '<label class="field"><span>Catatan admin (opsional)</span>' +
-    '<textarea id="pr-catatan" maxlength="500" placeholder="' + (keputusan === 'Ditolak' ? 'Tuliskan alasan penolakan' : 'Catatan tambahan bila ada') + '"></textarea></label>' +
-    '<button type="button" class="btn ' + (keputusan === 'Disetujui' ? 'btn-success' : 'btn-danger') +
-    ' btn-block" id="btn-pr-simpan">Simpan Keputusan</button>';
-  bukaModal('Proses Izin', html, function () {
-    $('btn-pr-simpan').addEventListener('click', function () {
-      var btn = this;
-      setBusy(btn, true, 'Menyimpan…');
-      api('izin_proses', { id_izin: id, keputusan: keputusan, catatan_admin: $('pr-catatan').value.trim() })
-        .then(function () {
-          toast('Izin ' + keputusan.toLowerCase() + '.', 'ok');
-          tutupModal();
-          muatPersetujuan();
-        })
-        .catch(function (e) {
-          if (tanganiErrorSesi(e)) return;
-          toast(errPesan(e), 'err');
-          setBusy(btn, false);
-        });
-    });
-  });
-}
-
-/* ================================================================ */
-/* SCREEN: Karyawan (admin CRUD) — F7                                 */
-/* ================================================================ */
-
-var dataKaryawan = [];
-var dataLokasiUntukForm = [];
-
-SCREENS.karyawan = {
-  title: 'Karyawan',
-  render: function (el) {
-    el.innerHTML =
-      '<button type="button" class="btn btn-primary btn-block" id="btn-kar-tambah" style="margin-bottom:12px">+ Tambah Karyawan</button>' +
-      '<div id="kar-hasil">' + loadingHTML('Memuat daftar karyawan…') + '</div>';
-    $('btn-kar-tambah').addEventListener('click', function () { bukaFormKaryawan(null); });
-    muatKaryawan();
-  }
-};
-
-function muatKaryawan() {
-  var kotak = $('kar-hasil');
-  if (!kotak) return;
-  var ka = apiTersimpan('karyawan_list', {});
-  var lo = apiTersimpan('lokasi_list', {});
-  var sumber = (ka && lo) ? Promise.resolve([ka, lo]) : null;
-  if (!sumber) kotak.innerHTML = loadingHTML('Memuat daftar karyawan…');
-  (sumber || Promise.all([apiLayar('karyawan_list', {}), apiLayar('lokasi_list', {})]))
-    .then(function (hasil) {
-      dataKaryawan = hasil[0].daftar || [];
-      dataLokasiUntukForm = (hasil[1].daftar || []).filter(function (l) { return l.status_aktif; });
-      if (!dataKaryawan.length) {
-        kotak.innerHTML = emptyHTML(ikonSvg('karyawan'), 'Belum ada karyawan. Tekan Tambah Karyawan.');
-        return;
-      }
-      kotak.innerHTML = dataKaryawan.map(function (k) {
-        return '<div class="row-item">' +
-          '<div class="row-head"><span class="row-name">' + esc(k.nama) + '</span>' +
-          '<span class="badge ' + (k.status_aktif ? 'aktif' : 'nonaktif') + '">' +
-          (k.status_aktif ? 'Aktif' : 'Nonaktif') + '</span></div>' +
-          '<div class="row-meta">@' + esc(k.username) + ' · ' + esc(k.jabatan || '—') + ' · role ' + esc(k.role) + '</div>' +
-          '<div class="row-meta">' + esc(k.id_karyawan) + ' · lokasi ' + esc(k.nama_lokasi || k.id_lokasi || '—') + '</div>' +
-          (k.wajib_ganti_pin ? '<div class="row-meta">' + ikonSvg('kunci') + ' Wajib ganti PIN (belum login ganti)</div>' : '') +
-          '<div class="btn-row">' +
-            '<button type="button" class="btn btn-outline btn-sm" data-ubah="' + esc(k.id_karyawan) + '">Ubah</button>' +
-            '<button type="button" class="btn btn-outline btn-sm" data-reset="' + esc(k.id_karyawan) + '">Reset PIN</button>' +
-            (k.status_aktif ? '<button type="button" class="btn btn-danger btn-sm" data-nonaktif="' + esc(k.id_karyawan) + '">Nonaktifkan</button>' : '') +
-          '</div>' +
-        '</div>';
-      }).join('');
-
-      Array.prototype.forEach.call(kotak.querySelectorAll('[data-ubah]'), function (b) {
-        b.addEventListener('click', function () {
-          var k = dataKaryawan.filter(function (x) { return x.id_karyawan === b.dataset.ubah; })[0];
-          if (k) bukaFormKaryawan(k);
-        });
-      });
-      Array.prototype.forEach.call(kotak.querySelectorAll('[data-reset]'), function (b) {
-        b.addEventListener('click', function () { resetPinKaryawan(b.dataset.reset); });
-      });
-      Array.prototype.forEach.call(kotak.querySelectorAll('[data-nonaktif]'), function (b) {
-        b.addEventListener('click', function () {
-          if (!confirm('Nonaktifkan karyawan ini? Ia tidak bisa login lagi.')) return;
-          setBusy(b, true, '…');
-          api('karyawan_hapus', { id: b.dataset.nonaktif })
-            .then(function () { toast('Karyawan dinonaktifkan.', 'ok'); muatKaryawan(); })
-            .catch(function (e) { if (!tanganiErrorSesi(e)) { toast(errPesan(e), 'err'); setBusy(b, false); } });
-        });
-      });
-    })
-    .catch(function (e) {
-      if (tanganiErrorSesi(e)) return;
-      kotak.innerHTML = errorHTML(errPesan(e));
-      pasangCobaLagi(kotak, muatKaryawan);
-    });
-}
-
-function bukaFormKaryawan(k) {
-  var baru = !k;
-  var html =
-    '<form id="form-karyawan" novalidate>' +
-      (baru ? '' : '<input type="hidden" id="kar-id" value="' + esc(k.id_karyawan) + '">') +
-      '<label class="field"><span>Nama lengkap</span><input type="text" id="kar-nama" maxlength="100" value="' + esc(baru ? '' : k.nama) + '" required></label>' +
-      '<label class="field"><span>Username (unik)</span><input type="text" id="kar-username" maxlength="40" autocapitalize="none" value="' + esc(baru ? '' : k.username) + '" required></label>' +
-      '<label class="field"><span>Jabatan</span><input type="text" id="kar-jabatan" maxlength="100" value="' + esc(baru ? '' : (k.jabatan || '')) + '"></label>' +
-      '<label class="field"><span>Role</span><select id="kar-role">' +
-        '<option value="karyawan"' + (!baru && k.role === 'karyawan' ? ' selected' : '') + '>Karyawan</option>' +
-        '<option value="admin"' + (!baru && k.role === 'admin' ? ' selected' : '') + '>Admin</option>' +
-      '</select></label>' +
-      '<label class="field"><span>Lokasi kerja</span><select id="kar-lokasi" required>' +
-        dataLokasiUntukForm.map(function (l) {
-          var terpilih = !baru && k.id_lokasi === l.id_lokasi ? ' selected' : '';
-          return '<option value="' + esc(l.id_lokasi) + '"' + terpilih + '>' + esc(l.nama_lokasi) + '</option>';
-        }).join('') +
-      '</select></label>' +
-      (baru
-        ? '<label class="field"><span>PIN awal (angka, nanti diganti saat login pertama)</span>' +
-          '<input type="text" inputmode="numeric" id="kar-pin" maxlength="12" required></label>'
-        : '<p class="small muted">Untuk mengubah PIN karyawan ini, gunakan tombol Reset PIN.</p>') +
-      '<p class="form-error" id="kar-error" hidden></p>' +
-      '<button type="submit" class="btn btn-primary btn-block" id="btn-kar-simpan">' + (baru ? 'Tambah Karyawan' : 'Simpan Perubahan') + '</button>' +
-    '</form>';
-
-  bukaModal(baru ? 'Tambah Karyawan' : 'Ubah Karyawan', html, function () {
-    $('form-karyawan').addEventListener('submit', function (ev) {
-      ev.preventDefault();
-      var err = $('kar-error');
-      err.hidden = true;
-      var payload = {
-        nama: $('kar-nama').value.trim(),
-        username: $('kar-username').value.trim(),
-        jabatan: $('kar-jabatan').value.trim(),
-        role: $('kar-role').value,
-        id_lokasi: $('kar-lokasi').value
-      };
-      if (baru) {
-        var pin = $('kar-pin').value.trim();
-        if (!/^\d+$/.test(pin)) { err.textContent = 'PIN harus berupa angka.'; err.hidden = false; return; }
-        payload.pin = pin;
-      } else {
-        payload.id_karyawan = $('kar-id').value;
-      }
-      var btn = $('btn-kar-simpan');
-      setBusy(btn, true, 'Menyimpan…');
-      api('karyawan_simpan', payload)
-        .then(function () {
-          toast(baru ? 'Karyawan ditambahkan.' : 'Perubahan disimpan.', 'ok');
-          tutupModal();
-          muatKaryawan();
-        })
-        .catch(function (e) {
-          if (tanganiErrorSesi(e)) return;
-          err.textContent = errPesan(e); err.hidden = false;
-          setBusy(btn, false);
-        });
-    });
-  });
-}
-
-function resetPinKaryawan(id) {
-  if (!confirm('Reset PIN karyawan ini? PIN lama hangus dan ia keluar dari semua sesi.')) return;
-  api('karyawan_reset_pin', { id_karyawan: id })
-    .then(function (d) {
-      var html =
-        '<div class="banner">' + ikonSvg('kunci') + ' <strong>PIN sementara untuk ' + esc(d.nama) + ':</strong></div>' +
-        '<p class="center" style="font-size:30px;font-weight:800;letter-spacing:6px">' + esc(d.pin) + '</p>' +
-        '<p class="small muted center">PIN ini <strong>hanya ditampilkan sekali</strong>. ' +
-        'Sampaikan ke karyawan; ia wajib mengganti PIN setelah login pertama.</p>' +
-        '<button type="button" class="btn btn-primary btn-block" id="btn-pin-ok">Saya sudah mencatat</button>';
-      bukaModal('Reset PIN Berhasil', html, function () {
-        $('btn-pin-ok').addEventListener('click', function () { tutupModal(); muatKaryawan(); });
-      });
-    })
-    .catch(function (e) { if (!tanganiErrorSesi(e)) toast(errPesan(e), 'err'); });
-}
-
-/* ================================================================ */
-/* SCREEN: Lokasi (admin CRUD) — F7                                  */
-/* ================================================================ */
-SCREENS.lokasi = {
-  title: 'Lokasi',
-  render: function (el) {
-    el.innerHTML =
-      '<button type="button" class="btn btn-primary btn-block" id="btn-lok-tambah" style="margin-bottom:12px">+ Tambah Lokasi</button>' +
-      '<div id="lok-hasil">' + loadingHTML('Memuat lokasi…') + '</div>';
-    $('btn-lok-tambah').addEventListener('click', function () { bukaFormLokasi(null); });
-    muatLokasi();
-  }
-};
-
-function muatLokasi() {
-  var kotak = $('lok-hasil');
-  if (!kotak) return;
-  muatPanel('lokasi_list', {}, kotak, 'Memuat lokasi…', function (data) {
-      var daftar = data.daftar || [];
-      if (!daftar.length) {
-        kotak.innerHTML = emptyHTML(ikonSvg('lokasi'), 'Belum ada lokasi. Tekan Tambah Lokasi lalu isi koordinat (atau Pakai Lokasi Saya).');
-        return;
-      }
-      kotak.innerHTML = daftar.map(function (l) {
-        return '<div class="row-item">' +
-          '<div class="row-head"><span class="row-name">' + esc(l.nama_lokasi) + '</span>' +
-          '<span class="badge ' + (l.status_aktif ? 'aktif' : 'nonaktif') + '">' + (l.status_aktif ? 'Aktif' : 'Nonaktif') + '</span></div>' +
-          '<div class="row-meta">' + ikonSvg('bumi') + ' ' + l.latitude + ', ' + l.longitude + ' · radius ' + l.radius_m + ' m</div>' +
-          '<div class="row-meta">' + l.karyawan_aktif + ' karyawan aktif</div>' +
-          '<div class="btn-row">' +
-            '<button type="button" class="btn btn-outline btn-sm" data-lok-ubah="' + esc(l.id_lokasi) + '">Ubah</button>' +
-            (l.status_aktif ? '<button type="button" class="btn btn-danger btn-sm" data-lok-matikan="' + esc(l.id_lokasi) + '">Nonaktifkan</button>' : '') +
-          '</div>' +
-        '</div>';
-      }).join('');
-      Array.prototype.forEach.call(kotak.querySelectorAll('[data-lok-ubah]'), function (b) {
-        b.addEventListener('click', function () {
-          var l = daftar.filter(function (x) { return x.id_lokasi === b.dataset.lokUbah; })[0];
-          if (l) bukaFormLokasi(l);
-        });
-      });
-      Array.prototype.forEach.call(kotak.querySelectorAll('[data-lok-matikan]'), function (b) {
-        b.addEventListener('click', function () {
-          if (!confirm('Nonaktifkan lokasi ini?')) return;
-          api('lokasi_hapus', { id: b.dataset.lokMatikan })
-            .then(function () { toast('Lokasi dinonaktifkan.', 'ok'); muatLokasi(); })
-            .catch(function (e) { if (!tanganiErrorSesi(e)) toast(errPesan(e), 'err'); });
-        });
-      });
-    })
-    .catch(function (e) {
-      if (tanganiErrorSesi(e)) return;
-      kotak.innerHTML = errorHTML(errPesan(e));
-      pasangCobaLagi(kotak, muatLokasi);
-    });
-}
-
-function bukaFormLokasi(l) {
-  var baru = !l;
-  var html =
-    '<form id="form-lokasi" novalidate>' +
-      (baru ? '' : '<input type="hidden" id="lok-id" value="' + esc(l.id_lokasi) + '">') +
-      '<label class="field"><span>Nama lokasi</span><input type="text" id="lok-nama" maxlength="100" value="' + esc(baru ? '' : l.nama_lokasi) + '" required></label>' +
-      '<div class="lok-peta-bungkus" id="lok-peta-bungkus" hidden>' +
-        '<div class="lok-peta" id="lok-peta" role="img" aria-label="Peta lokasi — geser pin untuk mengatur koordinat"></div>' +
-        '<p class="peta-ket small muted" id="lok-peta-ket">Geser pin untuk mengatur posisi lokasi.</p>' +
-      '</div>' +
-      '<label class="field"><span>Latitude</span><input type="text" inputmode="decimal" id="lok-lat" value="' + esc(baru ? '' : l.latitude) + '" required></label>' +
-      '<label class="field"><span>Longitude</span><input type="text" inputmode="decimal" id="lok-lng" value="' + esc(baru ? '' : l.longitude) + '" required></label>' +
-      '<button type="button" class="btn btn-outline btn-block" id="lok-pakai">' + ikonSvg('lokasi') + ' Pakai Lokasi Saya</button>' +
-      '<label class="field mt"><span>Radius (meter)</span><input type="number" id="lok-radius" min="10" max="10000" value="' + esc(baru ? '100' : l.radius_m) + '" required></label>' +
-      '<p class="form-error" id="lok-error" hidden></p>' +
-      '<button type="submit" class="btn btn-primary btn-block" id="btn-lok-simpan">' + (baru ? 'Tambah Lokasi' : 'Simpan Perubahan') + '</button>' +
-    '</form>';
-  bukaModal(baru ? 'Tambah Lokasi' : 'Ubah Lokasi', html, function () {
-    var petaLokasi = null;   // instance MapLibre di form ini
-
-    /** Perbarui peta berdasarkan nilai input lat/lng/radius. */
-    function perbaruiPetaForm() {
-      if (!petaLokasi) return;
-      var lat = angkaAtauNull($('lok-lat').value);
-      var lng = angkaAtauNull($('lok-lng').value);
-      var radius = angkaAtauNull($('lok-radius').value) || 100;
-      if (lat === null || lng === null) return;
-      petaLokasi.lapisanLingkaran('radius-form', lat, lng, radius, '#1b7a43', 0.12);
-      petaLokasi.lapisanPenanda('pin-form', lat, lng, {
-        jenis: 'pin', warna: '#1b7a43', draggable: true,
-        onDrag: function (nLat, nLng) {
-          $('lok-lat').value = Math.round(nLat * 1e6) / 1e6;
-          $('lok-lng').value = Math.round(nLng * 1e6) / 1e6;
-        },
-        onDragEnd: function () { perbaruiPetaForm(); }
-      });
-      try { petaLokasi.peta.easeTo({ center: [lng, lat], duration: 300 }); } catch (e) {}
-    }
-
-    // Muat peta (lazy) — bila gagal, form tetap berfungsi tanpa peta
-    var bungkus = $('lok-peta-bungkus');
-    var elPeta = $('lok-peta');
-    var latAwal = angkaAtauNull($('lok-lat').value);
-    var lngAwal = angkaAtauNull($('lok-lng').value);
-    if (latAwal === null || lngAwal === null) { latAwal = -0.5; lngAwal = 101.45; } // default Pekanbaru-ish
-    bungkus.hidden = false;
-    petaBuat(elPeta, { lat: latAwal, lng: lngAwal, zoom: 15 }).then(function (p) {
-      petaLokasi = p;
-      perbaruiPetaForm();
-    }).catch(function () {
-      petaGalat(elPeta, 'Peta tidak tersedia. Isi koordinat manual.');
-    });
-
-    // Input berubah → perbarui peta
-    ['lok-lat', 'lok-lng', 'lok-radius'].forEach(function (id) {
-      $(id).addEventListener('change', perbaruiPetaForm);
-      $(id).addEventListener('input', perbaruiPetaForm);
-    });
-
-    $('lok-pakai').addEventListener('click', function () {
-      var b = this;
-      setBusy(b, true, 'Membaca GPS…');
-      mintaLokasi(function (pos, galat) {
-        setBusy(b, false);
-        if (galat) { toast(galat.pesan, 'err'); return; }
-        $('lok-lat').value = Math.round(pos.lat * 1e6) / 1e6;
-        $('lok-lng').value = Math.round(pos.lng * 1e6) / 1e6;
-        perbaruiPetaForm();
-        toast('Koordinat dari GPS terisi (akurasi ± ' + Math.round(pos.akurasi) + ' m).', 'ok');
-      });
-    });
-    $('form-lokasi').addEventListener('submit', function (ev) {
-      ev.preventDefault();
-      var err = $('lok-error');
-      err.hidden = true;
-      var payload = {
-        nama_lokasi: $('lok-nama').value.trim(),
-        latitude: $('lok-lat').value.trim(),
-        longitude: $('lok-lng').value.trim(),
-        radius_m: $('lok-radius').value
-      };
-      if (!baru) payload.id_lokasi = $('lok-id').value;
-      var btn = $('btn-lok-simpan');
-      setBusy(btn, true, 'Menyimpan…');
-      api('lokasi_simpan', payload)
-        .then(function () {
-          toast(baru ? 'Lokasi ditambahkan.' : 'Perubahan disimpan.', 'ok');
-          tutupModal();
-          muatLokasi();
-        })
-        .catch(function (e) {
-          if (tanganiErrorSesi(e)) return;
-          err.textContent = errPesan(e); err.hidden = false;
-          setBusy(btn, false);
-        });
-    });
-  });
-}
-
-/* ================================================================ */
-/* SCREEN: Pengaturan + daftar hari libur (admin) — F7, F11          */
-/* ================================================================ */
-
-var UNITAS_PENGATURAN = {
-  jam_masuk: { label: 'Jam masuk', tipe: 'time', wajib: true },
-  jam_pulang: { label: 'Jam pulang', tipe: 'time', wajib: true },
-  toleransi_menit: { label: 'Toleransi keterlambatan (menit)', tipe: 'number', wajib: true },
-  hari_kerja: { label: 'Hari kerja (1=Senin … 7=Minggu)', tipe: 'text', wajib: true },
-  radius_default_m: { label: 'Radius default lokasi baru (m)', tipe: 'number', wajib: true },
-  akurasi_maks_m: { label: 'Akurasi GPS maksimal (m)', tipe: 'number', wajib: true },
-  foto_lebar_maks_px: { label: 'Sisi terpanjang foto (px)', tipe: 'number' },
-  foto_kualitas: { label: 'Kualitas foto JPEG (0.1–1)', tipe: 'number' },
-  zona_waktu: { label: 'Zona waktu server', tipe: 'text' },
-  sesi_jam: { label: 'Masa berlaku sesi (jam)', tipe: 'number' },
-  pin_panjang: { label: 'Panjang PIN (digit)', tipe: 'number' },
-  maks_gagal_login: { label: 'Batas gagal login', tipe: 'number' },
-  kunci_menit: { label: 'Lama akun terkunci (menit)', tipe: 'number' },
-  id_folder_foto: { label: 'ID folder foto Drive', tipe: 'text' }
-};
-var WajibUI = ['jam_masuk', 'jam_pulang', 'toleransi_menit', 'hari_kerja', 'radius_default_m', 'akurasi_maks_m'];
-
-SCREENS.pengaturan = {
-  title: 'Pengaturan',
-  render: function (el) {
-    var pg = apiTersimpan('pengaturan_get', {});
-    var lb = apiTersimpan('libur_list', {});
-    var sumber = (pg && lb) ? Promise.resolve([pg, lb]) : null;
-    if (!sumber) el.innerHTML = loadingHTML('Memuat pengaturan…');
-    (sumber || Promise.all([apiLayar('pengaturan_get', {}), apiLayar('libur_list', {})]))
-      .then(function (hasil) {
-        gambarPengaturan(el, hasil[0].pengaturan || {}, hasil[1].daftar || []);
-      })
-      .catch(function (e) {
-        if (tanganiErrorSesi(e)) return;
-        el.innerHTML = errorHTML(errPesan(e));
-        pasangCobaLagi(el, function () { SCREENS.pengaturan.render(el); });
-      });
-  }
-};
-
-function gambarPengaturan(el, s, libur) {
-  function input(key) {
-    var meta = UNITAS_PENGATURAN[key];
-    if (!meta) return '';
-    var val = s[key] === undefined ? '' : s[key];
-    return '<label class="field"><span>' + esc(meta.label) + '</span>' +
-      '<input type="' + meta.tipe + (meta.tipe === 'number' ? ' step="any"' : '') +
-      ' data-kunci="' + key + '" value="' + esc(val) + '"></label>';
-  }
-
-  el.innerHTML =
-    '<div class="card"><p class="card-title">Jam Kerja &amp; Parameter Absensi</p>' +
-    '<form id="form-pengaturan" novalidate>' +
-      WajibUI.map(input).join('') +
-      '<fieldset class="lanjutan"><legend>Pengaturan lanjutan</legend>' +
-        Object.keys(UNITAS_PENGATURAN).filter(function (k) { return WajibUI.indexOf(k) < 0; })
-          .map(input).join('') +
-      '</fieldset>' +
-      '<p class="form-error" id="set-error" hidden></p>' +
-      '<button type="submit" class="btn btn-primary btn-block" id="btn-set-simpan">Simpan Pengaturan</button>' +
-      '<p class="small muted mt">Perubahan hanya berlaku untuk absensi berikutnya; data lama tidak berubah.</p>' +
-    '</form></div>' +
-    '<div class="card"><p class="card-title">Daftar Hari Libur</p>' +
-      '<form id="form-libur" novalidate style="display:grid;grid-template-columns:1fr 1fr;gap:8px">' +
-        '<label class="field"><span>Tanggal</span><input type="date" id="libur-tanggal" required></label>' +
-        '<label class="field"><span>Keterangan</span><input type="text" id="libur-ket" maxlength="200" placeholder="contoh: Hari Raya" required></label>' +
-        '<p class="form-error" id="libur-error" hidden style="grid-column:1/-1"></p>' +
-        '<button type="submit" class="btn btn-primary" style="grid-column:1/-1">Tambah / Ubah Libur</button>' +
-      '</form>' +
-      '<div id="libur-daftar" class="mt">' +
-      (libur.length
-        ? libur.map(function (r) {
-            return '<div class="kv"><span>' + ikonSvg('kalender') + ' ' + esc(tampilTanggal(r.tanggal)) + ' — ' + esc(r.keterangan) + '</span>' +
-              '<button type="button" class="btn btn-danger btn-sm" data-libur-hapus="' + esc(r.tanggal) + '">Hapus</button></div>';
-          }).join('')
-        : '<p class="small muted">Belum ada hari libur.</p>') +
-      '</div>' +
-    '</div>';
-
-  $('form-pengaturan').addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    var err = $('set-error');
-    err.hidden = true;
-    var payload = {};
-    Array.prototype.forEach.call(this.querySelectorAll('[data-kunci]'), function (input) {
-      payload[input.dataset.kunci] = input.value.trim();
-    });
-    var btn = $('btn-set-simpan');
-    setBusy(btn, true, 'Menyimpan…');
-    api('pengaturan_simpan', payload)
-      .then(function () {
-        toast('Pengaturan tersimpan.', 'ok');
-        bukaScreen('pengaturan');
-      })
-      .catch(function (e) {
-        if (tanganiErrorSesi(e)) return;
-        err.textContent = errPesan(e); err.hidden = false;
-        setBusy(btn, false);
-      });
-  });
-
-  $('form-libur').addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    var err = $('libur-error');
-    err.hidden = true;
-    var tgl = $('libur-tanggal').value;
-    var ket = $('libur-ket').value.trim();
-    if (!tgl || !ket) { err.textContent = 'Tanggal dan keterangan wajib diisi.'; err.hidden = false; return; }
-    api('libur_simpan', { tanggal: tgl, keterangan: ket })
-      .then(function () { toast('Hari libur disimpan.', 'ok'); bukaScreen('pengaturan'); })
-      .catch(function (e) { if (!tanganiErrorSesi(e)) { err.textContent = errPesan(e); err.hidden = false; } });
-  });
-
-  Array.prototype.forEach.call(el.querySelectorAll('[data-libur-hapus]'), function (b) {
-    b.addEventListener('click', function () {
-      if (!confirm('Hapus permanen libur ' + b.dataset.liburHapus + '?')) return;
-      api('libur_hapus', { tanggal: b.dataset.liburHapus })
-        .then(function () { toast('Hari libur dihapus.', 'ok'); bukaScreen('pengaturan'); })
-        .catch(function (e) { if (!tanganiErrorSesi(e)) toast(errPesan(e), 'err'); });
-    });
-  });
-}
-
-/* ================================================================ */
-/* SCREEN: Rekap bulanan + ekspor CSV di sisi klien (F10)             */
-/* ================================================================ */
-
-var rekapTerakhir = null;
-
-SCREENS.rekap = {
-  title: 'Rekap',
-  render: function (el) {
-    el.innerHTML =
-      '<div class="filter-bar">' +
-        '<label class="field full"><span>Bulan</span><input type="month" id="rek-bulan" value="' + bulanIni() + '"></label>' +
-        '<button type="button" class="btn btn-primary" id="btn-rek-tampil">Tampilkan</button>' +
-        '<button type="button" class="btn btn-outline" id="btn-rek-csv" disabled>' + ikonSvg('unduh') + ' Ekspor CSV</button>' +
-      '</div>' +
-      '<div id="rek-hasil">' + loadingHTML('Memuat rekap…') + '</div>';
-    $('btn-rek-tampil').addEventListener('click', muatRekap);
-    $('btn-rek-csv').addEventListener('click', eksporRekapCSV);
-    muatRekap();
-  }
-};
-
-function muatRekap() {
-  var kotak = $('rek-hasil');
-  var btnCsv = $('btn-rek-csv');
-  var bulan = $('rek-bulan').value || bulanIni();
-  btnCsv.disabled = true;
-  rekapTerakhir = null;
-  muatPanel('rekap_bulanan', { bulan: bulan }, kotak, 'Memuat rekap bulanan…', function (data) {
-      rekapTerakhir = data;
-      var daftar = data.daftar || [];
-      if (!daftar.length) {
-        kotak.innerHTML = emptyHTML(ikonSvg('rekap'), 'Belum ada data karyawan untuk rekap.');
-        return;
-      }
-      kotak.innerHTML =
-        '<p class="small muted">Bulan ' + esc(data.bulan) + ' — ' + data.jumlah_hari_kerja +
-        ' hari kerja (tanpa libur), ' + data.hari_kerja_terlewat + ' sudah berlalu.</p>' +
-        '<div class="table-wrap"><table class="data"><thead><tr>' +
-          '<th>Karyawan</th><th>Hari Kerja</th><th>Hadir</th><th>Terlambat</th><th>Izin</th><th>Alpa</th><th>Belum Pulang</th>' +
-        '</tr></thead><tbody>' +
-        daftar.map(function (r) {
-          return '<tr><td>' + esc(r.nama) + (r.status_aktif ? '' : ' <span class="badge nonaktif">Nonaktif</span>') + '</td>' +
-            '<td>' + r.hari_kerja + '</td><td>' + r.hadir + '</td><td>' + r.terlambat + '</td>' +
-            '<td>' + r.izin + '</td><td>' + (r.alpa > 0 ? '<b style="color:var(--merah)">' + r.alpa + '</b>' : '0') + '</td>' +
-            '<td>' + r.belum_absen_pulang + '</td></tr>';
-        }).join('') + '</tbody></table></div>' +        '<p class="small muted mt">Definisi: <b>Hadir</b> = seluruh absensi bulan ini, termasuk yang terlambat; ' +
-            '<b>Terlambat</b> = bagian dari Hadir; ' +
-            '<b>Alpa</b> = hari kerja yang sudah lewat, bukan libur, tanpa absensi dan tanpa izin Disetujui. ' +
-            '<b>Belum Pulang</b> = baris absensi bulan ini tanpa jam pulang.</p>';
-      btnCsv.disabled = false;
-    })
-    .catch(function (e) {
-      if (tanganiErrorSesi(e)) return;
-      kotak.innerHTML = errorHTML(errPesan(e));
-      pasangCobaLagi(kotak, muatRekap);
-    });
-}
-
-function csvSel(s) {
-  var v = String(s === null || s === undefined ? '' : s);
-  return '"' + v.replace(/"/g, '""') + '"';
-}
-
-function eksporRekapCSV() {
-  if (!rekapTerakhir) return;
-  var baris = [['ID', 'Nama', 'Jabatan', 'Hari Kerja', 'Hadir', 'Terlambat', 'Izin', 'Alpa', 'Belum Absen Pulang']];
-  rekapTerakhir.daftar.forEach(function (r) {
-    baris.push([r.id_karyawan, r.nama, r.jabatan || '', r.hari_kerja, r.hadir, r.terlambat, r.izin, r.alpa, r.belum_absen_pulang]);
-  });
-  var csv = '\uFEFF' + baris.map(function (b) { return b.map(csvSel).join(';'); }).join('\r\n');
-  var blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-  var url = URL.createObjectURL(blob);
-  var a = document.createElement('a');
-  a.href = url;
-  a.download = 'rekap-absensi-' + rekapTerakhir.bulan + '.csv';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
-  toast('CSV rekap ' + rekapTerakhir.bulan + ' diunduh.', 'ok');
-}
-
-/* ================================================================ */
-/* SCREEN: Log audit (admin) — F12                                   */
-/* ================================================================ */
-
-SCREENS.log = {
-  title: 'Log',
-  render: function (el) {
-    var d = new Date();
-    var akhir = d.getFullYear() + '-' + jam2(d.getMonth() + 1) + '-' + jam2(d.getDate());
-    var d2 = new Date(d.getTime() - 6 * 86400000);
-    var awal = d2.getFullYear() + '-' + jam2(d2.getMonth() + 1) + '-' + jam2(d2.getDate());
-    el.innerHTML =
-      '<div class="filter-bar">' +
-        '<label class="field"><span>Dari</span><input type="date" id="log-dari" value="' + awal + '"></label>' +
-        '<label class="field"><span>Sampai</span><input type="date" id="log-sampai" value="' + akhir + '"></label>' +
-        '<button type="button" class="btn btn-primary" id="btn-log-tampil">Tampilkan</button>' +
-      '</div>' +
-      '<div id="log-hasil">' + loadingHTML('Memuat log…') + '</div>';
-    $('btn-log-tampil').addEventListener('click', muatLog);
-    muatLog();
-  }
-};
-
-function muatLog() {
-  var kotak = $('log-hasil');
-  if (!kotak) return;
-  muatPanel('log_list', { tanggal_mulai: $('log-dari').value, tanggal_selesai: $('log-sampai').value },
-    kotak, 'Memuat log…', function (data) {
-      var daftar = data.daftar || [];
-      if (!daftar.length) {
-        kotak.innerHTML = emptyHTML(ikonSvg('log'), 'Tidak ada aktivitas pada rentang tanggal ini.');
-        return;
-      }
-      kotak.innerHTML = daftar.map(function (r) {
-        return '<div class="row-item">' +
-          '<div class="row-head"><span class="row-name small">' + esc(tampilWaktu(r.waktu)) + '</span>' +
-          '<span class="badge">' + esc(r.aksi) + '</span></div>' +
-          '<div class="row-meta">' + esc(r.nama) + ' (' + esc(r.id_pengguna) + ')</div>' +
-          '<div class="row-meta">' + esc(r.detail) + '</div>' +
-        '</div>';
-      }).join('');
-    })
-    .catch(function (e) {
-      if (tanganiErrorSesi(e)) return;
-      kotak.innerHTML = errorHTML(errPesan(e));
-      pasangCobaLagi(kotak, muatLog);
-    });
-}
-
-/* ================================================================ */
 /* Boot aplikasi                                                     */
 /* ================================================================ */
 
@@ -2487,6 +1646,12 @@ function pulihkanSesi() {
   if (!token || !simpanan || !simpanan.role) {
     clearToken();
     tampilkanLogin();
+    return;
+  }
+  if (simpanan.role === 'admin') {
+    clearToken();
+    tampilkanLogin('Akun administrator. Silakan masuk lewat situs Dashboard Admin.',
+      { teks: 'Buka Dashboard Admin', url: SITUS_DASHBOARD });
     return;
   }
   // Tahap 1 — sesi optimistis: aplikasi langsung dirender dari data lokal;

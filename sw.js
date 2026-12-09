@@ -5,7 +5,7 @@
  * "mode offline" di luar cakupan (bagian 5 PRD).
  */
 
-var CACHE = 'absensi-shell-v19'; // Tahap 19: peta absen dikunci zoom otomatis (interaktif:false) + kunci generasi pembuatan peta
+var CACHE = 'absensi-shell-v20'; // Tahap 20: situs dipecah — app.js karyawan tanpa layar admin (dashboard/ situs terpisah)
 var SHELL = [
   './',
   './index.html',
@@ -34,8 +34,12 @@ self.addEventListener('install', function (e) {
 self.addEventListener('activate', function (e) {
   e.waitUntil(
     caches.keys().then(function (keys) {
+      // Buang hanya versi lama milik situs ini. Di origin yang sama ada
+      // dashboard/ dengan cache sendiri (absensi-dash-shell-vN) — jangan ikut
+      // terhapus.
+      var prefix = CACHE.replace(/-v\d+$/, '');
       return Promise.all(keys.map(function (k) {
-        return k === CACHE ? null : caches.delete(k);
+        return (k.indexOf(prefix) === 0 && k !== CACHE) ? caches.delete(k) : null;
       }));
     }).then(function () { return self.clients.claim(); })
   );
@@ -46,6 +50,8 @@ self.addEventListener('fetch', function (e) {
   if (req.method !== 'GET') return; // API selalu POST: biarkan lewat jaringan
   var url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  // Situs dashboard (bila berada di origin sama) punya service worker sendiri
+  if (url.pathname.indexOf('/dashboard/') !== -1) return;
 
   e.respondWith(
     fetch(req).then(function (res) {

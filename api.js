@@ -11,6 +11,12 @@
 
 var BACKEND_URL = 'https://script.google.com/macros/s/AKfycbwbguwykX8068cSwOslBmyumMTmdl5CGE3qGmmwG1IhlqoBn64ebqO12GgQEq3_LbQ/exec';
 
+// Dua situs, dua sesi login (localStorage terpisah).
+// URL situs Dashboard admin — default relatif berarti dashboard/ berada di
+// situs yang sama. Bila dashboard di-hosting terpisah, ganti URL absolut,
+// mis. 'https://absensi-dash.netlify.app/'.
+var SITUS_DASHBOARD = './dashboard/';
+
 var TOKEN_KEY = 'absensi_token';
 var USER_KEY = 'absensi_user';
 
